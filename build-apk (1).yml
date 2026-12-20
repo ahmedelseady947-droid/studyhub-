@@ -1,0 +1,134 @@
+name: Build APK and publish website
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          test -n "$ZIP" || { echo "No .zip file found in the repo"; exit 1; }
+          mkdir app
+          unzip -q "$ZIP" -d app
+          test -f app/package.json || { echo "package.json not found at the top level of the zip"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Check secrets
+        env:
+          URL: ${{ secrets.VITE_SUPABASE_URL }}
+          KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          APP: ${{ secrets.VITE_APP_URL }}
+        run: |
+          for v in URL KEY APP; do
+            if [ -z "${!v}" ]; then echo "Missing secret for $v"; exit 1; fi
+          done
+
+      - name: Point deep links to your website
+        env:
+          VITE_APP_URL: ${{ secrets.VITE_APP_URL }}
+        run: |
+          HOST=$(echo "$VITE_APP_URL" | sed -E 's#^https?://([^/]+).*#\1#')
+          PATHP=$(echo "$VITE_APP_URL" | sed -E 's#^https?://[^/]+##; s#/+$##')
+          [ -z "$PATHP" ] && PATHP=/
+          sed -i "s#YOUR-SITE.vercel.app#$HOST#; s#YOUR_PATH_PREFIX#$PATHP#" app/android/app/src/main/AndroidManifest.xml
+
+      - name: Build web app
+        working-directory: app
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_LIVEKIT_URL: ${{ secrets.VITE_LIVEKIT_URL }}
+          VITE_APP_URL: ${{ secrets.VITE_APP_URL }}
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Build APK
+        working-directory: app/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: StudyHub APK #${{ github.run_number }}
+          files: app/android/app/build/outputs/apk/debug/app-debug.apk
+
+  website:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          test -n "$ZIP" || { echo "No .zip file found in the repo"; exit 1; }
+          mkdir app
+          unzip -q "$ZIP" -d app
+          test -f app/package.json || { echo "package.json not found at the top level of the zip"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check secrets
+        env:
+          URL: ${{ secrets.VITE_SUPABASE_URL }}
+          KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          APP: ${{ secrets.VITE_APP_URL }}
+        run: |
+          for v in URL KEY APP; do
+            if [ -z "${!v}" ]; then echo "Missing secret for $v"; exit 1; fi
+          done
+
+      - name: Build website
+        working-directory: app
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_LIVEKIT_URL: ${{ secrets.VITE_LIVEKIT_URL }}
+          VITE_APP_URL: ${{ secrets.VITE_APP_URL }}
+        run: |
+          PATHP=$(echo "$VITE_APP_URL" | sed -E 's#^https?://[^/]+##; s#/+$##')
+          export VITE_BASE="${PATHP}/"
+          npm ci
+          npm run build
+          cp dist/index.html dist/404.html
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: app/dist
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
